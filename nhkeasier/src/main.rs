@@ -67,6 +67,7 @@ async fn main() -> Result<(), edict2::Error> {
         pool,
         sub_edict_creator,
         sub_enamdict_creator,
+        feed_cache: Default::default(),
     };
     let app = nhkeasier::router(state);
 

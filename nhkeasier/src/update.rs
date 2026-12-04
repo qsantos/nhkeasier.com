@@ -1,6 +1,7 @@
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::LazyLock;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use chrono::NaiveDate;
 use regex::Regex;
@@ -17,6 +18,19 @@ use crate::Story;
 const UPDATE_PERIOD: Duration = Duration::from_secs(3600);
 const BUILD_AUTHORIZE_URL: &str = "https://news.web.nhk/tix/build_authorize?idp=a-alaz&profileType=abroad&redirect_uri=https%3A%2F%2Fnews.web.nhk%2Fnews%2Feasy%2F&entity=none&area=130&pref=13&jisx0402=13101&postal=1000001";
 const STORY_LIST_URL: &str = "https://news.web.nhk/news/easy/news-list.json";
+
+/// Incremented each time an update of the stories ends, so that what is derived from them can be
+/// cached until the next one
+pub static STORIES_GENERATION: AtomicU64 = AtomicU64::new(0);
+
+/// Increments `STORIES_GENERATION` when dropped, so even when the update panics midway
+struct EndOfUpdate;
+
+impl Drop for EndOfUpdate {
+    fn drop(&mut self) {
+        STORIES_GENERATION.fetch_add(1, Ordering::Release);
+    }
+}
 
 static CONTENT_SELECTOR: LazyLock<scraper::Selector> =
     LazyLock::new(|| scraper::Selector::parse(".article-body").expect("invalid selector"));
@@ -528,6 +542,7 @@ pub async fn update_loop(pool: &Pool<Sqlite>) {
         .build()
         .expect("failed to build HTTP client");
     loop {
+        let end_of_update = EndOfUpdate;
         // Catch panics to avoid the situation where the server keeps running but the update job is
         // dead; the alternative would be to kill the whole process to make sure the panic is visible.
         if let Err(Error::AuthenticationFailure) = update_stories(pool, &client).await {
@@ -537,6 +552,7 @@ pub async fn update_loop(pool: &Pool<Sqlite>) {
                 .await
                 .expect("failed to fetch stories after authenticating");
         }
+        drop(end_of_update);
         tokio::time::sleep(UPDATE_PERIOD).await;
     }
 }

@@ -2,19 +2,20 @@ use std::any::Any;
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::hash::Hasher;
-use std::sync::{Arc, LazyLock};
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Instant;
 
 use askama::Template;
 use axum::{
     Router,
-    body::Body,
+    body::{Body, Bytes},
     extract,
-    http::{Response, StatusCode, header},
+    http::{HeaderMap, Response, StatusCode, header},
     response::{Html, IntoResponse, Redirect},
     routing::get,
 };
-use chrono::{Datelike, Duration, Local, NaiveDate, NaiveDateTime, TimeZone};
+use chrono::{Datelike, Duration, NaiveDate, NaiveDateTime, TimeZone, Utc};
 use regex::Regex;
 use serde::Deserialize;
 use sqlx::{FromRow, sqlite::SqliteRow};
@@ -25,6 +26,7 @@ use tower_http::trace::TraceLayer;
 
 use edict2::{DEINFLECT_DATA, SubEdictCreator, SubEnamdictCreator};
 
+use crate::update::STORIES_GENERATION;
 use crate::{DEBUG, JST, Story};
 
 /// Versions of the static files, used in their URLs so that browsers fetch them again when they
@@ -136,6 +138,9 @@ struct StoryTemplate<'a> {
 struct FeedTemplate<'a> {
     stories: Vec<Story<'a>>,
     furiganas: bool,
+    /// publication of the latest story; not the time of rendering, so that the feed only changes
+    /// when the stories do, and its ETag with it
+    last_build_date: Option<String>,
 }
 
 fn simple_message<'a>(title: &'a str, message: &'a str) -> Html<String> {
@@ -597,32 +602,129 @@ async fn contact_sent() -> impl IntoResponse {
     )
 }
 
-async fn feed(
-    extract::State(state): extract::State<Arc<State>>,
-    extract::Query(query): extract::Query<HashMap<String, String>>,
-) -> impl IntoResponse {
+/// The feed is fetched often (mostly by feed readers and crawlers), but only changes when stories
+/// are updated: render it once per update, and answer conditional requests with 304 Not Modified
+#[derive(Default)]
+pub struct FeedCache {
+    /// indexed by whether the feed has furiganas
+    variants: Mutex<[Option<CachedFeed>; 2]>,
+}
+
+#[derive(Clone)]
+struct CachedFeed {
+    /// value of `STORIES_GENERATION` before the stories were read
+    generation: u64,
+    etag: String,
+    last_modified: String,
+    content: Bytes,
+}
+
+async fn render_feed(pool: &sqlx::Pool<sqlx::Sqlite>, furiganas: bool) -> String {
     let rows =
         sqlx::query("SELECT * FROM nhkeasier_story ORDER BY published DESC, id DESC LIMIT 50")
-            .fetch_all(&state.pool)
+            .fetch_all(pool)
             .await
             .expect("failed to query database for last stories");
     let stories: Vec<Story> = rows
         .iter()
         .map(|row| Story::from_row(row).expect("failed to convert row to Story"))
         .collect();
-    let content = FeedTemplate {
+    let last_build_date = stories
+        .iter()
+        .map(|story| story.published)
+        .max()
+        .map(|published| JST.from_utc_datetime(&published).to_rfc2822());
+    FeedTemplate {
         stories,
-        furiganas: !query.contains_key("no-furiganas"),
+        furiganas,
+        last_build_date,
     }
     .render()
-    .expect("failed to render feed.rss template");
-    ([(header::CONTENT_TYPE, "application/rss+xml")], content)
+    .expect("failed to render feed.rss template")
+}
+
+async fn cached_feed(state: &State, furiganas: bool) -> CachedFeed {
+    // read before the stories, so that an update that ends while rendering makes the next request
+    // render again
+    let generation = STORIES_GENERATION.load(Ordering::Acquire);
+    let variant = usize::from(furiganas);
+    let previous = state.feed_cache.variants.lock().unwrap()[variant].clone();
+    if let Some(feed) = &previous
+        // no update job in debug builds, so the generation would never change
+        && !DEBUG
+        && feed.generation == generation
+    {
+        return feed.clone();
+    }
+
+    let content = render_feed(&state.pool, furiganas).await;
+    let etag = format!("\"{}\"", hash_contents(&[content.as_bytes()]));
+    let last_modified = match previous {
+        Some(previous) if previous.etag == etag => previous.last_modified,
+        _ => Utc::now().format("%a, %d %b %Y %H:%M:%S GMT").to_string(),
+    };
+    let feed = CachedFeed {
+        generation,
+        etag,
+        last_modified,
+        content: Bytes::from(content),
+    };
+    state.feed_cache.variants.lock().unwrap()[variant] = Some(feed.clone());
+    feed
+}
+
+/// Whether the client already has the version of the response with this `ETag` and
+/// `Last-Modified`
+fn is_not_modified(headers: &HeaderMap, etag: &str, last_modified: &str) -> bool {
+    // Apache's mod_deflate appends "-gzip" to the ETag of the responses it compresses, so clients
+    // send it back with the suffix
+    fn opaque_tag(tag: &str) -> &str {
+        let tag = tag.trim();
+        let tag = tag.strip_prefix("W/").unwrap_or(tag);
+        let tag = tag.trim_matches('"');
+        tag.strip_suffix("-gzip").unwrap_or(tag)
+    }
+    // If-None-Match takes precedence over If-Modified-Since (RFC 9110, section 13.1.3)
+    if let Some(if_none_match) = headers.get(header::IF_NONE_MATCH) {
+        let Ok(if_none_match) = if_none_match.to_str() else {
+            return false;
+        };
+        return if_none_match
+            .split(',')
+            .any(|tag| tag.trim() == "*" || opaque_tag(tag) == opaque_tag(etag));
+    }
+    // clients send back the Last-Modified they received, so comparing the strings is enough
+    headers
+        .get(header::IF_MODIFIED_SINCE)
+        .is_some_and(|if_modified_since| if_modified_since == last_modified)
+}
+
+async fn feed(
+    extract::State(state): extract::State<Arc<State>>,
+    extract::Query(query): extract::Query<HashMap<String, String>>,
+    headers: HeaderMap,
+) -> Response<Body> {
+    let feed = cached_feed(&state, !query.contains_key("no-furiganas")).await;
+    let validators = [
+        (header::ETAG, feed.etag.clone()),
+        (header::LAST_MODIFIED, feed.last_modified.clone()),
+    ];
+    if is_not_modified(&headers, &feed.etag, &feed.last_modified) {
+        return (StatusCode::NOT_MODIFIED, validators).into_response();
+    }
+    (
+        [(header::CONTENT_TYPE, "application/rss+xml")],
+        validators,
+        feed.content,
+    )
+        .into_response()
 }
 
 pub struct State {
     pub pool: sqlx::Pool<sqlx::Sqlite>,
     pub sub_edict_creator: SubEdictCreator,
     pub sub_enamdict_creator: SubEnamdictCreator,
+    pub feed_cache: FeedCache,
 }
 
 pub fn router(state: State) -> Router {
@@ -691,6 +793,40 @@ mod tests {
         let response = handle_panic(Box::new(()));
         assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
         assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+    }
+
+    #[test]
+    fn test_is_not_modified() {
+        let etag = "\"0123456789abcdef\"";
+        let last_modified = "Fri, 04 Dec 2026 21:00:00 GMT";
+        let check = |name, value: &'static str| {
+            let mut headers = HeaderMap::new();
+            headers.insert(name, header::HeaderValue::from_static(value));
+            is_not_modified(&headers, etag, last_modified)
+        };
+        assert!(!is_not_modified(&HeaderMap::new(), etag, last_modified));
+        assert!(check(header::IF_NONE_MATCH, "\"0123456789abcdef\""));
+        assert!(check(header::IF_NONE_MATCH, "\"0123456789abcdef-gzip\""));
+        assert!(check(header::IF_NONE_MATCH, "W/\"0123456789abcdef\""));
+        assert!(check(
+            header::IF_NONE_MATCH,
+            "\"other\", \"0123456789abcdef\""
+        ));
+        assert!(check(header::IF_NONE_MATCH, "*"));
+        assert!(!check(header::IF_NONE_MATCH, "\"fedcba9876543210\""));
+        assert!(check(
+            header::IF_MODIFIED_SINCE,
+            "Fri, 04 Dec 2026 21:00:00 GMT"
+        ));
+        assert!(!check(
+            header::IF_MODIFIED_SINCE,
+            "Thu, 03 Dec 2026 21:00:00 GMT"
+        ));
+        // If-None-Match takes precedence
+        let mut headers = HeaderMap::new();
+        headers.insert(header::IF_NONE_MATCH, "\"other\"".parse().unwrap());
+        headers.insert(header::IF_MODIFIED_SINCE, last_modified.parse().unwrap());
+        assert!(!is_not_modified(&headers, etag, last_modified));
     }
 
     #[test]

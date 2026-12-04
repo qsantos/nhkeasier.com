@@ -6,7 +6,9 @@
         <description>Latest stories from NHK News Web easy</description>
         <atom:link href="https://nhkeasier.com/feed/" rel="self"/>
         <language>en-us</language>
-        <lastBuildDate>{{ Local::now().to_rfc2822() }}</lastBuildDate>
+        {%- if let Some(last_build_date) = last_build_date %}
+        <lastBuildDate>{{ last_build_date }}</lastBuildDate>
+        {%- endif %}
         <itunes:image href="https://nhkeasier.com/static/logo.png" />
         <itunes:category text="Education">
             <itunes:category text="Language Learning"/>
