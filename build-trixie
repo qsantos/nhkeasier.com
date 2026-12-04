@@ -1,15 +1,16 @@
 #!/usr/bin/env bash
 set -Eeuo pipefail
-if ! docker --version >/dev/null; then
-    echo "docker not found; to install on Debian, run 'sudo apt-get install docker.io'" >&2
+if ! podman --version >/dev/null; then
+    echo "podman not found; to install on Debian, run 'sudo apt-get install podman'" >&2
     exit 1
 fi
 COMMAND=(
-    docker run
+    # rootless, so no need for sudo
+    podman run
     # Make Ctrl+C work
     --init --tty
-    # Make sure to use same user and group ids for mapped files
-    --user "$(id -u)":"$(id -g)"
+    # Run as the same user as on the host, so that it owns the files it creates
+    --userns=keep-id
     # Remove container after running
     --rm
     # Share cargo registry with host
@@ -21,7 +22,7 @@ COMMAND=(
     # Set working directory
     --workdir=/app
     # Same as target VPS; slim-trixie lacks some dependencies
-    rust:trixie
+    docker.io/library/rust:trixie
     # Build command
     cargo build --release
 )
