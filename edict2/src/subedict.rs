@@ -11,6 +11,21 @@ use crate::{Deinflector, Error, iter_fragments};
 static KATAKANA_RUN_PATTERN: LazyLock<Regex> =
     LazyLock::new(|| Regex::new("[ァ-ヺー]+").expect("invalid KATAKANA_RUN_PATTERN regex"));
 
+/// What follows the name of a person, such as an honorific or a title (トランプさん, トランプ前大統領)
+///
+/// Titles that often follow other words (e.g. 大臣 in 産業大臣, or 教授 in 大学教授) are left out.
+static PERSON_SUFFIX_PATTERN: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(concat!(
+        "さん|さま|様|氏|選手|容疑者|被告|政権",
+        "|(?:前|元|副|次期)*(?:大統領|首相|会長|知事|監督)",
+    ))
+    .expect("invalid PERSON_SUFFIX_PATTERN regex")
+});
+
+/// Words that are much more likely to be meant as names in the news (e.g. トランプ is the president
+/// more often than playing cards), even without an honorific or a title (e.g. トランプ関税)
+const WORDS_MEANT_AS_NAMES: &[&str] = &["トランプ"];
+
 /// The index of a dictionary in data/, built by build.rs
 macro_rules! index {
     ($name:literal) => {
@@ -89,8 +104,20 @@ fn is_plausible_name(fragment: &str, katakana_runs: &HashSet<&str>) -> bool {
     if !could_be_name(fragment) {
         return false;
     }
-    let is_katakana = fragment.chars().all(|c| matches!(c, 'ァ'..='ヺ' | 'ー'));
-    !is_katakana || katakana_runs.contains(fragment)
+    !fragment.chars().all(is_katakana) || katakana_runs.contains(fragment)
+}
+
+fn is_katakana(c: char) -> bool {
+    matches!(c, 'ァ'..='ヺ' | 'ー')
+}
+
+fn is_kanji(c: char) -> bool {
+    matches!(c, '々' | '\u{3400}'..='\u{4dbf}' | '\u{4e00}'..='\u{9fff}')
+}
+
+/// The longest suffix made only of matching characters
+fn trailing_run(s: &str, is_match: impl Fn(char) -> bool) -> &str {
+    &s[s.trim_end_matches(is_match).len()..]
 }
 
 /// Whether a single kana matched the reading of a word usually written in kanji; for example, し
@@ -179,9 +206,53 @@ impl SubEnamdictCreator {
         })
     }
 
+    fn is_name(&self, name: &str) -> bool {
+        self.enamdict.lookup(name).is_some()
+    }
+
+    /// Find strings used as the name of a person, since they are followed by an honorific or a
+    /// title; they can be names even when they are also words
+    ///
+    /// Where a name starts is unknown, so this includes all the candidates (e.g. 本 in 山本さん).
+    fn find_persons<'a>(&self, content: &'a str, edict: &SubEdictCreator) -> HashSet<&'a str> {
+        let mut persons = HashSet::default();
+        for m in PERSON_SUFFIX_PATTERN.find_iter(content) {
+            // championships, rather than players (e.g. 世界選手権)
+            if content[m.start()..].starts_with("選手権") {
+                continue;
+            }
+            let before = &content[..m.start()];
+
+            // directly before the suffix: トランプ大統領, 山本さん, or 太郎 in 山本太郎さん
+            let run = trailing_run(before, |c| is_katakana(c) || is_kanji(c));
+            persons.extend(run.char_indices().map(|(start, _)| &run[start..]));
+
+            // other parts of a foreign name: ビル in ビル・ゲイツさん
+            let run = trailing_run(before, |c| is_katakana(c) || c == '・');
+            persons.extend(run.split('・'));
+
+            // surname before a given name: 山本 in 山本太郎さん; both must span all the kanji, to
+            // avoid splitting given names (e.g. 日向 in 渋野日向子さん), and the kanji must not be a
+            // single name or word (e.g. 海老 in 海老名さん)
+            let run = trailing_run(before, is_kanji);
+            if edict.is_word(run) || self.is_name(run) {
+                continue;
+            }
+            for (i, _) in run.char_indices().skip(2) {
+                let (surname, given_name) = run.split_at(i);
+                // NOTE: single characters are not indexed (see could_be_name)
+                if given_name.chars().count() == 1 || self.is_name(given_name) {
+                    persons.insert(surname);
+                }
+            }
+        }
+        persons
+    }
+
     /// Names are only looked up for strings that are not also words in EDICT, since those are
     /// much more likely to be meant as words (e.g. 森 is “forest” more often than the surname),
-    /// and that look like names (see is_plausible_name)
+    /// unless they are used as the name of a person at least once (see find_persons), and that look
+    /// like names (see is_plausible_name)
     pub fn from(&self, content: &str, edict: &SubEdictCreator) -> Vec<String> {
         let start = Instant::now();
         let fragments: HashSet<&str> = iter_fragments(content).collect();
@@ -189,11 +260,16 @@ impl SubEnamdictCreator {
             .find_iter(content)
             .map(|m| m.as_str())
             .collect();
+        let persons = self.find_persons(content, edict);
 
         // (entry, key) pairs, to know through which keys each entry was matched
         let mut matches = Vec::new();
         for fragment in fragments {
-            if !is_plausible_name(fragment, &katakana_runs) || edict.is_word(fragment) {
+            if !is_plausible_name(fragment, &katakana_runs)
+                || (edict.is_word(fragment)
+                    && !persons.contains(fragment)
+                    && !WORDS_MEANT_AS_NAMES.contains(&fragment))
+            {
                 continue;
             }
             if let Some((key, entries)) = self.enamdict.lookup(fragment) {

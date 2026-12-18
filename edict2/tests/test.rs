@@ -61,4 +61,28 @@ fn test_names() {
     assert!(!headwords.iter().any(|h| h.starts_with("ツカ\t")));
     // words are not looked up as names
     assert!(enamdict_headwords("森").is_empty());
+    assert!(enamdict_headwords("ボルトとナット").is_empty());
+    // unless they are followed by an honorific or a title
+    for text in [
+        "ボルト選手",
+        "ボルト前大統領",
+        "ボルト元会長",
+        "ウサイン・ボルトさん",
+        "ボルト・ウサインさん",
+        "ボルトさんは、ボルトを締めました",
+    ] {
+        let headwords = enamdict_headwords(text);
+        assert!(headwords.contains(&"\tボルト".to_string()), "{text}");
+    }
+    for text in ["山本さん", "山本由伸選手"] {
+        let headwords = enamdict_headwords(text);
+        assert!(headwords.contains(&"山本\tやまもと".to_string()), "{text}");
+    }
+    // 日向子 is a single given name
+    let headwords = enamdict_headwords("渋野日向子選手");
+    assert!(!headwords.iter().any(|h| h.starts_with("日向\t")));
+    // or they are much more likely to be names in the news
+    assert!(enamdict_headwords("トランプ関税").contains(&"\tトランプ".to_string()));
+    // 選手権 is a championship, not a player
+    assert!(enamdict_headwords("世界選手権").is_empty());
 }
